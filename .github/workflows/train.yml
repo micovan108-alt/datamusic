@@ -1,4 +1,4 @@
-name: Walk & Jump 5h Sessions
+name: Walk & Jump Fast Sessions
 
 on:
   workflow_dispatch:
@@ -31,28 +31,40 @@ jobs:
           node-version: '20'
       - name: Install planck-js
         run: npm install planck-js
-      - name: Run 5h locomotion session
+      - name: Locate script and run fast locomotion
         env:
           MAX_RUNTIME_HOURS: '5'
           LOCOMOTION_MODE: ${{ github.event.client_payload.mode || github.event.inputs.mode || 'mixed' }}
-        run: node train_walk_jump.js
+          ARENA_COUNT: '32'
+          EPISODE_STEPS: '480'
+          PRETRAIN_STEPS: '4000'
+          IMITATION_START: '0.65'
+          IMITATION_MIN: '0.15'
+        run: |
+          if [ -f "train_walk_jump.js" ]; then
+            SCRIPT="train_walk_jump.js"
+          else
+            SCRIPT=$(find . -maxdepth 3 -name "*walk*jump*.js" -o -name "*train*.js" | head -n 1)
+          fi
+
+          if [ -z "$SCRIPT" ]; then
+            echo "Khong thay file train_walk_jump.js trong repo! Hay tao file train_walk_jump.js roi push len repo nhe."
+            exit 1
+          fi
+
+          echo "Dang chay script: $SCRIPT"
+          node "$SCRIPT"
       - name: Commit updated brains
-        id: commit_step
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add brain_alpha.json brain_omega.json
-          if git diff --staged --quiet; then
-            echo "changed=false" >> $GITHUB_OUTPUT
-          else
-            git commit -m "chore: save walk/jump brains (gen session)"
-            git push
-            echo "changed=true" >> $GITHUB_OUTPUT
-          fi
+          git add brain_alpha.json brain_omega.json 2>/dev/null || true
+          git diff --staged --quiet || git commit -m "chore: fast walk/jump brains update"
+          git push
       - name: Trigger next 5h session
         if: always()
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.TRAIN_TOKEN || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           CUR_IDX: ${{ github.event.client_payload.chain_index || github.event.inputs.chain_index || '1' }}
           MAX_CHAINS: ${{ github.event.client_payload.max_chains || github.event.inputs.max_chains || '4' }}
@@ -60,12 +72,12 @@ jobs:
         run: |
           NEXT_IDX=$((CUR_IDX + 1))
           if [ "$NEXT_IDX" -le "$MAX_CHAINS" ]; then
-            echo "Kích hoạt phiên tiếp theo: $NEXT_IDX / $MAX_CHAINS"
+            echo "Kich hoat phien tiep theo: $NEXT_IDX / $MAX_CHAINS"
             curl -s -X POST \
               -H "Accept: application/vnd.github+json" \
               -H "Authorization: Bearer $GH_TOKEN" \
               "https://api.github.com/repos/$REPO/dispatches" \
               -d "{\"event_type\":\"next-train-session\",\"client_payload\":{\"mode\":\"$MODE_VAL\",\"chain_index\":\"$NEXT_IDX\",\"max_chains\":\"$MAX_CHAINS\"}}"
           else
-            echo "Đã đủ $MAX_CHAINS phiên, dừng chuỗi tự động."
+            echo "Da du $MAX_CHAINS phien, dung chuoi tu dong."
           fi
