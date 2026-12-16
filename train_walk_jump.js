@@ -3,13 +3,13 @@ const planckModule = require('planck-js');
 const planck = planckModule.default || planckModule;
 const Vec2 = planck.Vec2;
 
-const ARENA_COUNT = Number(process.env.ARENA_COUNT || 32);
-const EPISODE_STEPS = Number(process.env.EPISODE_STEPS || 480);
+const ARENA_COUNT = Number(process.env.ARENA_COUNT || 24);
+const EPISODE_STEPS = Number(process.env.EPISODE_STEPS || 540);
 const TARGET_GENS = Number(process.env.TARGET_GENS || 999999);
 const LOCOMOTION_MODE = process.env.LOCOMOTION_MODE || 'mixed'; // 'walk_jump' | 'parkour' | 'mixed'
-const IMITATION_START = Number(process.env.IMITATION_START || 0.65);
+const IMITATION_START = Number(process.env.IMITATION_START || 0.55);
 const IMITATION_MIN = Number(process.env.IMITATION_MIN || 0.15);
-const PRETRAIN_STEPS = Number(process.env.PRETRAIN_STEPS || 4000);
+const PRETRAIN_STEPS = Number(process.env.PRETRAIN_STEPS || 2000);
 
 const MAX_RUNTIME_HOURS = Number(process.env.MAX_RUNTIME_HOURS || 5);
 const MAX_RUNTIME_MS = MAX_RUNTIME_HOURS * 60 * 60 * 1000;
@@ -17,9 +17,12 @@ const MAX_RUNTIME_MS = MAX_RUNTIME_HOURS * 60 * 60 * 1000;
 const ALPHA_BRAIN_FILE = './brain_alpha.json';
 const OMEGA_BRAIN_FILE = './brain_omega.json';
 
-const CAT_ENV        = 0x0001;
-const CAT_ALPHA_BODY = 0x0002;
-const CAT_OMEGA_BODY = 0x0004;
+const CAT_ENV         = 0x0001;
+const CAT_ALPHA_BODY  = 0x0002;
+const CAT_OMEGA_BODY  = 0x0004;
+const CAT_ALPHA_SWORD = 0x0008;
+const CAT_OMEGA_SWORD = 0x0010;
+const CAT_DUMMY       = 0x0020;
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 
@@ -75,7 +78,7 @@ class DeepNeuralNetwork {
         return act;
     }
 
-    trainSupervised(inputs, targets, lr = 0.012) {
+    trainSupervised(inputs, targets, lr = 0.008) {
         const activations = [inputs];
         const preActs = [];
         let act = inputs;
@@ -132,7 +135,7 @@ class DeepNeuralNetwork {
         }
     }
 
-    static antitheticPair(parent, sigma = 0.14) {
+    static antitheticPair(parent, sigma = 0.12) {
         const pos = new DeepNeuralNetwork(parent.sizes, parent.exportData());
         const neg = new DeepNeuralNetwork(parent.sizes, parent.exportData());
         for (let l = 0; l < parent.weights.length; l++) {
@@ -150,7 +153,7 @@ class DeepNeuralNetwork {
         return [pos, neg];
     }
 
-    static crossoverAndMutate(p1, p2, rate = 0.14, power = 0.18) {
+    static crossoverAndMutate(p1, p2, rate = 0.12, power = 0.16) {
         const child = new DeepNeuralNetwork(p1.sizes, p1.exportData());
         for (let l = 0; l < child.weights.length; l++) {
             for (let r = 0; r < child.weights[l].length; r++) {
@@ -170,66 +173,69 @@ class DeepNeuralNetwork {
     }
 }
 
-class LocomotionTeacher {
-    static computeAction(radar, phase, step, torsoLean, velX) {
+class ProceduralTeacher {
+    static computeTeacherAction(params) {
+        const { mode, distToTarget, radar, phase, step, parryWindow, torsoLean } = params;
         const sinL = Math.sin(phase);
         const cosL = Math.cos(phase);
         const sinR = Math.sin(phase + Math.PI);
         const cosR = Math.cos(phase + Math.PI);
 
-        const obstacleAhead = radar[0] > 0.08 || radar[1] > 0.08;
-        const pitAhead = radar[1] < -0.40 || radar[2] < -0.50;
-        const needJump = obstacleAhead || pitAhead;
+        const obstacleAhead = (radar[0] > 0.10 || radar[1] > 0.10 || radar[1] < -0.45);
+        const shouldMove = (mode === 'walk_jump' || mode === 'parkour') || (distToTarget > 1.55);
+        const gaitDrive = shouldMove ? 0.96 : (distToTarget < 0.95 ? -0.45 : 0.12);
 
-        const runBoost = needJump ? 1.0 : 0.94;
-        const leanFwd = clamp(torsoLean * 0.78 + (needJump ? -0.10 : 0.08), -0.35, 0.35);
+        let hipL   = gaitDrive * 0.65 * sinL + clamp(torsoLean * 0.72, -0.35, 0.35);
+        let kneeL  = cosL > 0 ? -0.88 * cosL * Math.abs(gaitDrive) : 0.55;
+        let ankleL = -0.35 * sinL * Math.abs(gaitDrive) - clamp(torsoLean * 0.5, -0.3, 0.3);
 
-        let hipL   = runBoost * 0.68 * sinL + leanFwd;
-        let kneeL  = cosL > 0 ? -0.92 * cosL : 0.52;
-        let ankleL = -0.38 * sinL - clamp(torsoLean * 0.5, -0.3, 0.3);
+        let hipR   = gaitDrive * 0.65 * sinR + clamp(torsoLean * 0.72, -0.35, 0.35);
+        let kneeR  = cosR > 0 ? -0.88 * cosR * Math.abs(gaitDrive) : 0.55;
+        let ankleR = -0.35 * sinR * Math.abs(gaitDrive) - clamp(torsoLean * 0.5, -0.3, 0.3);
 
-        let hipR   = runBoost * 0.68 * sinR + leanFwd;
-        let kneeR  = cosR > 0 ? -0.92 * cosR : 0.52;
-        let ankleR = -0.38 * sinR - clamp(torsoLean * 0.5, -0.3, 0.3);
-
-        if (needJump) {
-            const jumpPulse = Math.sin(step * 0.30);
-            if (jumpPulse > 0.05) {
-                hipL = 0.78; kneeL = -0.95; ankleL = 0.38;
-                hipR = 0.56; kneeR = -0.74; ankleR = 0.38;
+        if (obstacleAhead && (mode === 'walk_jump' || mode === 'parkour')) {
+            const jumpCycle = Math.sin(step * 0.28);
+            if (jumpCycle > 0.05) {
+                hipL = 0.72; kneeL = -0.90; ankleL = 0.35;
+                hipR = 0.52; kneeR = -0.68; ankleR = 0.35;
             } else {
-                hipL = 0.45; kneeL = -0.55;
-                hipR = 0.45; kneeR = -0.55;
+                hipL = 0.45; kneeL = -0.50;
+                hipR = 0.45; kneeR = -0.50;
             }
         }
 
-        const shldL  = -0.55 * sinL + 0.12;
-        const elbowL = 0.45 + 0.25 * Math.max(0, -sinL);
-        const shldR  = -0.55 * sinR + 0.12;
-        const elbowR = 0.45 + 0.25 * Math.max(0, -sinR);
-
-        const speedErr = clamp((3.2 - velX) * 0.30, -0.5, 0.9);
+        const shldL  = -gaitDrive * 0.50 * sinL + 0.15;
+        const elbowL = 0.35 + 0.2 * Math.max(0, -sinL);
+        const shldR  = 0.20 - gaitDrive * 0.25 * sinR;
+        const elbowR = 0.40;
+        const wristR = 0.10;
 
         return [
             clamp(hipL, -1, 1), clamp(kneeL, -1, 1), clamp(ankleL, -1, 1),
             clamp(hipR, -1, 1), clamp(kneeR, -1, 1), clamp(ankleR, -1, 1),
             clamp(shldL, -1, 1), clamp(elbowL, -1, 1),
-            clamp(shldR, -1, 1), clamp(elbowR, -1, 1),
-            clamp(speedErr, -1, 1)
+            clamp(shldR, -1, 1), clamp(elbowR, -1, 1), clamp(wristR, -1, 1),
+            clamp(gaitDrive, -1, 1)
         ];
     }
 }
 
-class WalkerStickman {
+class Stickman {
     constructor(world, x, y, direction, brain, isAlpha) {
         this.world = world;
         this.dir = direction;
         this.brain = brain;
         this.isAlpha = isAlpha;
 
+        this.hp = 100;
         this.fitness = 0;
+        this.hitsLanded = 0;
+        this.parries = 0;
+        this.slashEnergy = 0;
         this.startX = x;
         this.maxReachedX = 0;
+        this.hitCooldown = 0;
+        this.parryWindow = 0;
         this.fallen = false;
         this.lastSupportFoot = null;
         this.doubleStanceFrames = 0;
@@ -237,18 +243,17 @@ class WalkerStickman {
 
         const groupIndex = isAlpha ? -1 : -2;
         const bodyCat = isAlpha ? CAT_ALPHA_BODY : CAT_OMEGA_BODY;
-        const limbFilter = {
-            filterGroupIndex: groupIndex,
-            filterCategoryBits: bodyCat,
-            filterMaskBits: CAT_ENV
-        };
+        const bodyMask = CAT_ENV | CAT_DUMMY | (isAlpha ? (CAT_OMEGA_BODY | CAT_OMEGA_SWORD) : (CAT_ALPHA_BODY | CAT_ALPHA_SWORD));
+        const swordCat = isAlpha ? CAT_ALPHA_SWORD : CAT_OMEGA_SWORD;
+        const swordMask = CAT_ENV | CAT_DUMMY | (isAlpha ? (CAT_OMEGA_BODY | CAT_OMEGA_SWORD) : (CAT_ALPHA_BODY | CAT_ALPHA_SWORD));
+        const limbFilter = { filterGroupIndex: groupIndex, filterCategoryBits: bodyCat, filterMaskBits: bodyMask };
 
-        this.torso = world.createDynamicBody({ position: Vec2(x, y), linearDamping: 0.12, angularDamping: 0.65 });
-        this.torso.createFixture(planck.Box(0.11, 0.36), { density: 2.2, friction: 0.6, ...limbFilter });
+        this.torso = world.createDynamicBody({ position: Vec2(x, y), linearDamping: 0.14, angularDamping: 0.65 });
+        this.torso.createFixture(planck.Box(0.11, 0.36), { density: 2.3, friction: 0.6, ...limbFilter });
 
         this.head = world.createDynamicBody({ position: Vec2(x, y + 0.54), angularDamping: 0.45 });
-        this.head.createFixture(planck.Circle(0.16), { density: 0.8, friction: 0.4, ...limbFilter });
-        world.createJoint(planck.RevoluteJoint({ enableLimit: true, lowerAngle: -0.22, upperAngle: 0.22, enableMotor: true, maxMotorTorque: 22 }, this.torso, this.head, Vec2(x, y + 0.38)));
+        this.head.createFixture(planck.Circle(0.16), { density: 0.85, friction: 0.4, ...limbFilter });
+        world.createJoint(planck.RevoluteJoint({ enableLimit: true, lowerAngle: -0.22, upperAngle: 0.22, enableMotor: true, maxMotorTorque: 24 }, this.torso, this.head, Vec2(x, y + 0.38)));
 
         const makePart = (px, py, hw, hh, density, friction = 0.9) => {
             const b = world.createDynamicBody({ position: Vec2(px, py), linearDamping: 0.10, angularDamping: 0.35 });
@@ -256,36 +261,58 @@ class WalkerStickman {
             return b;
         };
 
-        this.thighL = makePart(x - 0.02, y - 0.56, 0.068, 0.22, 1.6);
-        this.shinL  = makePart(x - 0.02, y - 0.98, 0.056, 0.22, 1.3);
-        this.footL  = makePart(x - 0.02 + 0.05 * direction, y - 1.22, 0.13, 0.035, 1.7, 3.0);
+        this.thighL = makePart(x - 0.02, y - 0.56, 0.068, 0.22, 1.65);
+        this.shinL  = makePart(x - 0.02, y - 0.98, 0.056, 0.22, 1.35);
+        this.footL  = makePart(x - 0.02 + 0.05 * direction, y - 1.22, 0.125, 0.035, 1.7, 2.8);
 
-        this.thighR = makePart(x + 0.02, y - 0.56, 0.068, 0.22, 1.6);
-        this.shinR  = makePart(x + 0.02, y - 0.98, 0.056, 0.22, 1.3);
-        this.footR  = makePart(x + 0.02 + 0.05 * direction, y - 1.22, 0.13, 0.035, 1.7, 3.0);
+        this.thighR = makePart(x + 0.02, y - 0.56, 0.068, 0.22, 1.65);
+        this.shinR  = makePart(x + 0.02, y - 0.98, 0.056, 0.22, 1.35);
+        this.footR  = makePart(x + 0.02 + 0.05 * direction, y - 1.22, 0.125, 0.035, 1.7, 2.8);
 
-        this.armUL = makePart(x - 0.03 * direction, y + 0.16, 0.052, 0.19, 0.8);
-        this.armLL = makePart(x - 0.03 * direction, y - 0.18, 0.046, 0.18, 0.7);
-        this.armUR = makePart(x + 0.04 * direction, y + 0.16, 0.052, 0.19, 0.8);
-        this.armLR = makePart(x + 0.04 * direction, y - 0.18, 0.046, 0.18, 0.7);
+        this.armUL = makePart(x - 0.03 * direction, y + 0.16, 0.052, 0.19, 0.85);
+        this.armLL = makePart(x - 0.03 * direction, y - 0.18, 0.046, 0.18, 0.75);
 
-        const hipLim   = direction > 0 ? [-0.58, 0.98] : [-0.98, 0.58];
-        const kneeLim  = direction > 0 ? [-2.00, 0.02] : [-0.02, 2.00];
-        const ankleLim = [-0.45, 0.45];
-        const shldLim  = direction > 0 ? [-0.95, 1.60] : [-1.60, 0.95];
-        const elbowLim = direction > 0 ? [0.05, 1.90]  : [-1.90, -0.05];
+        const armX = x + 0.08 * direction;
+        this.armUR = makePart(armX, y + 0.18, 0.055, 0.19, 0.9);
+        this.armLR = makePart(armX + 0.08 * direction, y - 0.06, 0.048, 0.18, 0.8);
+
+        const wristX = armX + 0.14 * direction;
+        const wristY = y - 0.20;
+        const initSwordAngle = direction > 0 ? -0.58 : 0.58;
+        const ux = -Math.sin(initSwordAngle);
+        const uy = Math.cos(initSwordAngle);
+
+        this.sword = world.createDynamicBody({
+            position: Vec2(wristX + ux * 0.36, wristY + uy * 0.36),
+            angle: initSwordAngle,
+            bullet: true,
+            linearDamping: 0.07,
+            angularDamping: 0.18
+        });
+        this.sword.createFixture(planck.Box(0.028, 0.46), {
+            density: 0.55, friction: 0.2, restitution: 0.25,
+            filterGroupIndex: groupIndex, filterCategoryBits: swordCat, filterMaskBits: swordMask
+        });
+
+        const hipLim   = direction > 0 ? [-0.55, 0.95] : [-0.95, 0.55];
+        const kneeLim  = direction > 0 ? [-1.95, 0.02] : [-0.02, 1.95];
+        const ankleLim = [-0.42, 0.42];
+        const shldLim  = direction > 0 ? [-0.90, 2.30] : [-2.30, 0.90];
+        const elbowLim = direction > 0 ? [0.05, 2.15]  : [-2.15, -0.05];
+        const wristLim = [-0.65, 0.65];
 
         this.jointSpecs = [
-            { j: this.makeJoint(this.torso, this.thighL, Vec2(x - 0.02, y - 0.34), hipLim[0], hipLim[1], 145), lim: hipLim,   kp: 17, kd: 1.4, maxSpd: 11 },
-            { j: this.makeJoint(this.thighL, this.shinL, Vec2(x - 0.02, y - 0.78), kneeLim[0], kneeLim[1], 125), lim: kneeLim,  kp: 19, kd: 1.5, maxSpd: 13 },
+            { j: this.makeJoint(this.torso, this.thighL, Vec2(x - 0.02, y - 0.34), hipLim[0], hipLim[1], 140), lim: hipLim,   kp: 17, kd: 1.4, maxSpd: 11 },
+            { j: this.makeJoint(this.thighL, this.shinL, Vec2(x - 0.02, y - 0.78), kneeLim[0], kneeLim[1], 120), lim: kneeLim,  kp: 19, kd: 1.5, maxSpd: 13 },
             { j: this.makeJoint(this.shinL, this.footL,  Vec2(x - 0.02, y - 1.20), ankleLim[0], ankleLim[1], 80), lim: ankleLim, kp: 20, kd: 1.6, maxSpd: 9 },
-            { j: this.makeJoint(this.torso, this.thighR, Vec2(x + 0.02, y - 0.34), hipLim[0], hipLim[1], 145), lim: hipLim,   kp: 17, kd: 1.4, maxSpd: 11 },
-            { j: this.makeJoint(this.thighR, this.shinR, Vec2(x + 0.02, y - 0.78), kneeLim[0], kneeLim[1], 125), lim: kneeLim,  kp: 19, kd: 1.5, maxSpd: 13 },
+            { j: this.makeJoint(this.torso, this.thighR, Vec2(x + 0.02, y - 0.34), hipLim[0], hipLim[1], 140), lim: hipLim,   kp: 17, kd: 1.4, maxSpd: 11 },
+            { j: this.makeJoint(this.thighR, this.shinR, Vec2(x + 0.02, y - 0.78), kneeLim[0], kneeLim[1], 120), lim: kneeLim,  kp: 19, kd: 1.5, maxSpd: 13 },
             { j: this.makeJoint(this.shinR, this.footR,  Vec2(x + 0.02, y - 1.20), ankleLim[0], ankleLim[1], 80), lim: ankleLim, kp: 20, kd: 1.6, maxSpd: 9 },
             { j: this.makeJoint(this.torso, this.armUL,  Vec2(x - 0.03 * direction, y + 0.30), shldLim[0], shldLim[1], 65),   lim: shldLim,  kp: 14, kd: 1.2, maxSpd: 9 },
             { j: this.makeJoint(this.armUL, this.armLL,  Vec2(x - 0.03 * direction, y - 0.02), elbowLim[0], elbowLim[1], 55), lim: elbowLim, kp: 15, kd: 1.2, maxSpd: 10 },
-            { j: this.makeJoint(this.torso, this.armUR,  Vec2(x + 0.04 * direction, y + 0.30), shldLim[0], shldLim[1], 65),   lim: shldLim,  kp: 14, kd: 1.2, maxSpd: 9 },
-            { j: this.makeJoint(this.armUR, this.armLR,  Vec2(x + 0.04 * direction, y - 0.02), elbowLim[0], elbowLim[1], 55), lim: elbowLim, kp: 15, kd: 1.2, maxSpd: 10 }
+            { j: this.makeJoint(this.torso, this.armUR,  Vec2(x + 0.04 * direction, y + 0.30), shldLim[0], shldLim[1], 95),   lim: shldLim,  kp: 18, kd: 1.3, maxSpd: 14 },
+            { j: this.makeJoint(this.armUR, this.armLR,  Vec2(armX + 0.04 * direction, y + 0.04), elbowLim[0], elbowLim[1], 85), lim: elbowLim, kp: 18, kd: 1.3, maxSpd: 14 },
+            { j: this.makeJoint(this.armLR, this.sword,  Vec2(wristX, wristY), wristLim[0], wristLim[1], 85), lim: wristLim, kp: 20, kd: 1.4, maxSpd: 14 }
         ];
     }
 
@@ -295,20 +322,35 @@ class WalkerStickman {
         }, bodyA, bodyB, anchor));
     }
 
+    getSwordEndpoints() {
+        const sp = this.sword.getPosition();
+        const sa = this.sword.getAngle();
+        const ux = -Math.sin(sa);
+        const uy = Math.cos(sa);
+        return {
+            hiltX: sp.x - ux * 0.46, hiltY: sp.y - uy * 0.46,
+            guardX: sp.x - ux * 0.32, guardY: sp.y - uy * 0.32,
+            tipX: sp.x + ux * 0.46, tipY: sp.y + uy * 0.46,
+            midX: sp.x + ux * 0.10, midY: sp.y + uy * 0.10
+        };
+    }
+
     scanTerrain(terrainSampler) {
         const px = this.torso.getPosition().x;
         const py = this.torso.getPosition().y;
         return [0.45, 0.95, 1.55, 2.25, 3.0].map(dist => clamp((terrainSampler(px + dist * this.dir) - (py - 1.2)) / 2.0, -2, 2));
     }
 
-    buildInputs(terrainSampler) {
+    buildInputs(context) {
         const pos = this.torso.getPosition();
         const vel = this.torso.getLinearVelocity();
         const headY = this.head.getPosition().y;
-        const groundY = terrainSampler(pos.x);
+        const groundY = context.terrainSampler(pos.x);
+        const sw = this.getSwordEndpoints();
         const footLOnGround = this.footL.getContactList() !== null ? 1 : 0;
         const footROnGround = this.footR.getContactList() !== null ? 1 : 0;
-        const radar = this.scanTerrain(terrainSampler);
+        const oppSw = context.oppSword || sw;
+        const radar = this.scanTerrain(context.terrainSampler);
 
         const inputs = [
             (pos.y - groundY) / 2.0, this.torso.getAngle() / Math.PI, this.torso.getAngularVelocity() / 5.0,
@@ -320,6 +362,16 @@ class WalkerStickman {
             ((this.footR.getPosition().x - pos.x) * this.dir) / 1.0,
             (this.footL.getPosition().y - groundY) / 1.0,
             (this.footR.getPosition().y - groundY) / 1.0,
+            ((context.targetPos.x - pos.x) * this.dir) / 8.0,
+            (context.targetPos.y - pos.y) / 3.0,
+            (context.targetVel.x * this.dir) / 5.0,
+            ((sw.tipX - context.targetPos.x) * this.dir) / 4.0,
+            (sw.tipY - context.targetPos.y) / 3.0,
+            this.sword.getAngularVelocity() / 10.0,
+            ((oppSw.tipX - pos.x) * this.dir) / 4.0,
+            (oppSw.tipY - pos.y) / 3.0,
+            this.parryWindow > 0 ? 1 : 0,
+            this.hp / 100, context.oppHp / 100,
             ...radar
         ];
 
@@ -329,11 +381,14 @@ class WalkerStickman {
         return { inputs, radar, footLOnGround, footROnGround };
     }
 
-    thinkAndAct(terrainSampler, step, imitationWeight) {
+    thinkAndAct(context, step, imitationWeight) {
+        if (this.hitCooldown > 0) this.hitCooldown--;
+        if (this.parryWindow > 0) this.parryWindow--;
+
         const pos = this.torso.getPosition();
         const vel = this.torso.getLinearVelocity();
         const headY = this.head.getPosition().y;
-        const groundY = terrainSampler(pos.x);
+        const groundY = context.terrainSampler(pos.x);
 
         if (this.fallen || pos.y < -1.5 || (headY - groundY) < 1.0) {
             if (!this.fallen) {
@@ -341,34 +396,37 @@ class WalkerStickman {
                 this.fitness -= 40;
                 this.jointSpecs.forEach(s => s.j.enableMotor(false));
             }
+            this.slashEnergy = 0;
             return;
         }
 
-        const forwardVel = vel.x * this.dir;
-        const { inputs, radar, footLOnGround, footROnGround } = this.buildInputs(terrainSampler);
+        this.gaitPhase += 0.18;
+        const { inputs, radar, footLOnGround, footROnGround } = this.buildInputs(context);
         const nnOut = this.brain.predict(inputs);
-        const teacherOut = LocomotionTeacher.computeAction(radar, this.gaitPhase, step, this.torso.getAngle() * this.dir, forwardVel);
+        const distToTarget = Math.abs(context.targetPos.x - pos.x);
+        const teacherOut = ProceduralTeacher.computeTeacherAction({
+            mode: context.mode, distToTarget, radar, phase: this.gaitPhase,
+            step, parryWindow: this.parryWindow, torsoLean: this.torso.getAngle() * this.dir
+        });
 
-        if (imitationWeight > 0.05 && Math.random() < 0.35) {
-            this.brain.trainSupervised(inputs, teacherOut, 0.004 * imitationWeight);
+        if (imitationWeight > 0.05 && Math.random() < 0.30) {
+            this.brain.trainSupervised(inputs, teacherOut, 0.003 * imitationWeight);
         }
 
         const blended = nnOut.map((v, i) => clamp(v * (1 - imitationWeight) + teacherOut[i] * imitationWeight, -1, 1));
-        const cadence = 0.16 + Math.max(0, blended[10]) * 0.09;
-        this.gaitPhase += cadence;
-
+        const gaitDrive = blended[11];
+        const sinL = Math.sin(this.gaitPhase), sinR = Math.sin(this.gaitPhase + Math.PI);
         const balanceCorr = clamp(this.torso.getAngle() * this.dir * 0.85, -0.45, 0.45);
+
         const canonicalCmds = [
-            clamp(blended[0] + balanceCorr, -1, 1),
-            clamp(blended[1], -1, 1),
-            clamp(blended[2] - balanceCorr * 0.7, -1, 1),
-            clamp(blended[3] + balanceCorr, -1, 1),
-            clamp(blended[4], -1, 1),
-            clamp(blended[5] - balanceCorr * 0.7, -1, 1),
-            clamp(blended[6], -1, 1),
-            clamp(blended[7], -1, 1),
-            clamp(blended[8], -1, 1),
-            clamp(blended[9], -1, 1)
+            clamp(gaitDrive * 0.55 * sinL * 0.4 + blended[0] * 0.6 + balanceCorr, -1, 1),
+            clamp(Math.abs(gaitDrive) * (sinL * gaitDrive > 0 ? -0.75 * Math.abs(sinL) : 0.55) * 0.4 + blended[1] * 0.6, -1, 1),
+            clamp(blended[2] * 0.65 - balanceCorr * 0.7, -1, 1),
+            clamp(gaitDrive * 0.55 * sinR * 0.4 + blended[3] * 0.6 + balanceCorr, -1, 1),
+            clamp(Math.abs(gaitDrive) * (sinR * gaitDrive > 0 ? -0.75 * Math.abs(sinR) : 0.55) * 0.4 + blended[4] * 0.6, -1, 1),
+            clamp(blended[5] * 0.65 - balanceCorr * 0.7, -1, 1),
+            clamp(blended[6], -1, 1), clamp(blended[7], -1, 1),
+            clamp(blended[8], -1, 1), clamp(blended[9], -1, 1), clamp(blended[10], -1, 1)
         ];
 
         for (let i = 0; i < this.jointSpecs.length; i++) {
@@ -381,8 +439,11 @@ class WalkerStickman {
             spec.j.setMotorSpeed(motorVel);
         }
 
+        this.slashEnergy = clamp(this.sword.getLinearVelocity().length() / 10, 0, 1);
+
         const heightAboveGround = headY - groundY;
-        this.fitness += heightAboveGround >= 1.50 ? 0.25 : -(1.50 - heightAboveGround) * 0.7;
+        const forwardVel = vel.x * this.dir;
+        this.fitness += heightAboveGround >= 1.50 ? 0.25 : -(1.50 - heightAboveGround) * 0.65;
         this.fitness -= Math.abs(this.torso.getAngle()) * 0.12;
 
         if (footLOnGround === 1 && footROnGround === 0) {
@@ -395,39 +456,46 @@ class WalkerStickman {
             this.doubleStanceFrames = 0;
         } else if (footLOnGround === 1 && footROnGround === 1) {
             this.doubleStanceFrames++;
-            if (this.doubleStanceFrames > 18 && Math.abs(forwardVel) > 0.2) this.fitness -= 0.35;
+            if (this.doubleStanceFrames > 20 && Math.abs(forwardVel) > 0.2) this.fitness -= 0.30;
         }
 
         const progress = (pos.x - this.startX) * this.dir;
         if (progress > this.maxReachedX) {
-            this.fitness += (progress - this.maxReachedX) * 26.0;
+            this.fitness += (progress - this.maxReachedX) * 25.0;
             this.maxReachedX = progress;
         }
-        this.fitness += Math.max(0, forwardVel) * 0.55;
+        this.fitness += Math.max(0, forwardVel) * 0.50;
         if (footLOnGround === 0 && footROnGround === 0 && pos.y > groundY + 1.38) {
             this.fitness += 0.35;
         }
     }
 }
 
-const INPUT_SIZE = 36;
-const ARCH = [INPUT_SIZE, 64, 48, 32, 11];
+const INPUT_SIZE = 54;
+const ARCH = [INPUT_SIZE, 72, 48, 32, 12];
 
 function loadBrainFile(filePath, label) {
     if (fs.existsSync(filePath)) {
         try {
             const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
             if (data.pop?.[0]?.sizes?.[0] === INPUT_SIZE) {
-                console.log(`[${label}] Nap nao tu ${filePath} (Gen ${data.generation})`);
+                console.log(`[${label}] Nap nao (54 input) tu ${filePath} (Gen ${data.generation})`);
                 const pop = data.pop.map(b => new DeepNeuralNetwork(b.sizes, b));
                 while (pop.length < ARENA_COUNT) {
-                    pop.push(DeepNeuralNetwork.crossoverAndMutate(pop[0], pop[Math.min(1, pop.length - 1)], 0.14, 0.18));
+                    pop.push(DeepNeuralNetwork.crossoverAndMutate(pop[0], pop[Math.min(1, pop.length - 1)], 0.12, 0.18));
                 }
-                return { generation: data.generation || 1, pop: pop.slice(0, ARENA_COUNT), stats: data.stats || [] };
+                return {
+                    generation: data.generation || 1,
+                    pop: pop.slice(0, ARENA_COUNT),
+                    hof: (data.hof || []).map(b => new DeepNeuralNetwork(b.sizes, b)),
+                    stats: data.stats || []
+                };
+            } else {
+                console.log(`[${label}] File ${filePath} khong khop INPUT_SIZE=54 -> khoi tao moi chuan kien truc 54.`);
             }
         } catch (_) {}
     }
-    return { generation: 1, pop: Array.from({ length: ARENA_COUNT }, () => new DeepNeuralNetwork(ARCH)), stats: [] };
+    return { generation: 1, pop: Array.from({ length: ARENA_COUNT }, () => new DeepNeuralNetwork(ARCH)), hof: [], stats: [] };
 }
 
 let stateAlpha = loadBrainFile(ALPHA_BRAIN_FILE, 'Alpha');
@@ -437,24 +505,25 @@ function saveBrains() {
     const dump = (st) => JSON.stringify({
         generation: st.generation,
         pop: st.pop.map(b => b.exportData()),
+        hof: st.hof.map(b => b.exportData()),
         stats: st.stats
     });
     fs.writeFileSync(ALPHA_BRAIN_FILE, dump(stateAlpha));
     fs.writeFileSync(OMEGA_BRAIN_FILE, dump(stateOmega));
 }
 
-function buildLocomotionWorld(courseType, brainA, brainO) {
+function buildLocomotionWorld(mode, brainA, brainO) {
     const world = planck.World({ gravity: Vec2(0, -15.5) });
     const ground = world.createBody();
-    const addBox = (cx, cy, hw, hh, friction = 2.5) => ground.createFixture(planck.Box(hw, hh, Vec2(cx, cy), 0), { friction, filterCategoryBits: CAT_ENV, filterMaskBits: 0xFFFF });
-    const addSlope = (x1, y1, x2, y2, friction = 2.5) => ground.createFixture(planck.Edge(Vec2(x1, y1), Vec2(x2, y2)), { friction, filterCategoryBits: CAT_ENV, filterMaskBits: 0xFFFF });
+    const addBox = (cx, cy, hw, hh, friction = 2.4) => ground.createFixture(planck.Box(hw, hh, Vec2(cx, cy), 0), { friction, filterCategoryBits: CAT_ENV, filterMaskBits: 0xFFFF });
+    const addSlope = (x1, y1, x2, y2, friction = 2.4) => ground.createFixture(planck.Edge(Vec2(x1, y1), Vec2(x2, y2)), { friction, filterCategoryBits: CAT_ENV, filterMaskBits: 0xFFFF });
 
     addBox(-8.2, 3.5, 0.2, 4.0);
     addBox(8.2, 3.5, 0.2, 4.0);
 
     let terrainSampler = () => 0;
 
-    if (courseType === 'walk_jump') {
+    if (mode === 'walk_jump') {
         addBox(-5.5, -0.5, 2.6, 0.5, 2.5);
         addSlope(-2.9, 0, -1.2, 0.5, 2.5);
         addSlope(-1.2, 0.5, 0.6, 0, 2.5);
@@ -485,27 +554,32 @@ function buildLocomotionWorld(courseType, brainA, brainO) {
 
     return {
         world,
+        mode,
         terrainSampler,
-        alpha: new WalkerStickman(world, -6.2, 1.38, 1, brainA, true),
-        omega: new WalkerStickman(world, -5.2, 1.38, 1, brainO, false)
+        alpha: new Stickman(world, -6.2, 1.38, 1, brainA, true),
+        omega: new Stickman(world, -5.2, 1.38, 1, brainO, false)
     };
 }
 
 function evolveSingleBrain(state, scores) {
     const ranked = state.pop.map((brain, idx) => ({ brain, score: scores[idx] })).sort((a, b) => b.score - a.score);
+    if (state.generation % 3 === 0) {
+        state.hof.push(new DeepNeuralNetwork(ARCH, ranked[0].brain.exportData()));
+        if (state.hof.length > 10) state.hof.shift();
+    }
     const nextGen = [
         new DeepNeuralNetwork(ARCH, ranked[0].brain.exportData()),
         new DeepNeuralNetwork(ARCH, ranked[1].brain.exportData())
     ];
-    for (let k = 0; k < 8; k++) {
-        const [p, n] = DeepNeuralNetwork.antitheticPair(ranked[k % 4].brain, k < 4 ? 0.10 : 0.22);
+    for (let k = 0; k < 7; k++) {
+        const [p, n] = DeepNeuralNetwork.antitheticPair(ranked[k % 4].brain, k < 3 ? 0.09 : 0.20);
         nextGen.push(p, n);
     }
     while (nextGen.length < ARENA_COUNT) {
         nextGen.push(DeepNeuralNetwork.crossoverAndMutate(
             ranked[Math.floor(Math.random() * 4)].brain,
-            ranked[Math.floor(Math.random() * 6)].brain,
-            0.14, 0.18
+            ranked[Math.floor(Math.random() * 5)].brain,
+            0.12, 0.18
         ));
     }
     state.stats.push({ gen: state.generation, score: Number(ranked[0].score.toFixed(1)) });
@@ -523,15 +597,18 @@ if (PRETRAIN_STEPS > 0 && stateAlpha.generation === 1 && stateOmega.generation =
             Math.random() < 0.25 ? (Math.random() < 0.5 ? 0.35 : -0.75) : 0,
             0, 0, 0
         ];
-        const targetOut = LocomotionTeacher.computeAction(radar, phase, it, 0, 1.5);
+        const targetOut = ProceduralTeacher.computeTeacherAction({
+            mode: 'walk_jump', distToTarget: 4.0, radar, phase, step: it, parryWindow: 0, torsoLean: 0
+        });
         const fakeInput = new Array(INPUT_SIZE).fill(0);
         fakeInput[0] = 0.7; fakeInput[5] = 0.72;
         fakeInput[8] = Math.sin(phase); fakeInput[9] = Math.cos(phase);
         fakeInput[10] = Math.sin(phase + Math.PI); fakeInput[11] = Math.cos(phase + Math.PI);
-        for (let r = 0; r < 5; r++) fakeInput[16 + r] = radar[r];
+        fakeInput[25] = 1; fakeInput[26] = 1;
+        for (let r = 0; r < 5; r++) fakeInput[27 + r] = radar[r];
 
-        stateAlpha.pop[0].trainSupervised(fakeInput, targetOut, 0.012);
-        stateOmega.pop[0].trainSupervised(fakeInput, targetOut, 0.012);
+        stateAlpha.pop[0].trainSupervised(fakeInput, targetOut, 0.008);
+        stateOmega.pop[0].trainSupervised(fakeInput, targetOut, 0.008);
     }
     for (let i = 1; i < ARENA_COUNT; i++) {
         stateAlpha.pop[i] = DeepNeuralNetwork.crossoverAndMutate(stateAlpha.pop[0], stateAlpha.pop[0], 0.15, 0.08);
@@ -543,30 +620,43 @@ const startGen = stateAlpha.generation;
 const t0 = Date.now();
 const deadline = t0 + MAX_RUNTIME_MS;
 
-console.log(`Bat dau ca toc do cao tu Gen ${startGen} (ARENA=${ARENA_COUNT}, STEPS=${EPISODE_STEPS}, tu ngat sau ${MAX_RUNTIME_HOURS}h)...`);
+console.log(`Bat dau ca (vat ly chuan 54 input) tu Gen ${startGen}, tu ngat sau ${MAX_RUNTIME_HOURS}h...`);
 
 for (let g = 0; g < TARGET_GENS; g++) {
     if (Date.now() >= deadline) {
-        console.log(`Cham moc ${MAX_RUNTIME_HOURS}h -> tu ngat de luu nao va mo phien moi!`);
+        console.log(`Cham moc ${MAX_RUNTIME_HOURS}h -> tu ngat luu nao!`);
         break;
     }
 
     const decay = Math.min(1, (stateAlpha.generation - 1) / 80);
     const curImitation = Math.max(IMITATION_MIN, IMITATION_START * (1 - decay) + IMITATION_MIN * decay);
-
-    const courseType = LOCOMOTION_MODE === 'mixed'
-        ? (g % 2 === 0 ? 'walk_jump' : 'parkour')
-        : LOCOMOTION_MODE;
+    const mode = LOCOMOTION_MODE === 'mixed' ? (g % 2 === 0 ? 'walk_jump' : 'parkour') : LOCOMOTION_MODE;
 
     const arenas = Array.from({ length: ARENA_COUNT }, (_, i) =>
-        buildLocomotionWorld(courseType, stateAlpha.pop[i], stateOmega.pop[i])
+        buildLocomotionWorld(mode, stateAlpha.pop[i], stateOmega.pop[i])
     );
 
     for (let step = 0; step < EPISODE_STEPS; step++) {
         for (const a of arenas) {
-            a.alpha.thinkAndAct(a.terrainSampler, step, curImitation);
-            a.omega.thinkAndAct(a.terrainSampler, step, curImitation);
-            a.world.step(1 / 60, 8, 4);
+            const ctxA = {
+                mode: a.mode,
+                terrainSampler: a.terrainSampler,
+                targetPos: a.omega.torso.getPosition(),
+                targetVel: a.omega.torso.getLinearVelocity(),
+                oppSword: a.omega.getSwordEndpoints(),
+                oppHp: a.omega.hp
+            };
+            const ctxO = {
+                mode: a.mode,
+                terrainSampler: a.terrainSampler,
+                targetPos: a.alpha.torso.getPosition(),
+                targetVel: a.alpha.torso.getLinearVelocity(),
+                oppSword: a.alpha.getSwordEndpoints(),
+                oppHp: a.alpha.hp
+            };
+            a.alpha.thinkAndAct(ctxA, step, curImitation);
+            a.omega.thinkAndAct(ctxO, step, curImitation);
+            a.world.step(1 / 60, 10, 5);
         }
     }
 
@@ -576,7 +666,7 @@ for (let g = 0; g < TARGET_GENS; g++) {
     if ((g + 1) % 10 === 0 || g === TARGET_GENS - 1 || Date.now() >= deadline) {
         saveBrains();
         const elapsedMin = ((Date.now() - t0) / 60000).toFixed(1);
-        console.log(`[${courseType}] Gen ${stateAlpha.generation} | Alpha: ${bestA.toFixed(1)} | Omega: ${bestO.toFixed(1)} | im=${curImitation.toFixed(2)} | ${elapsedMin}m`);
+        console.log(`[${mode}] Gen ${stateAlpha.generation} | Alpha: ${bestA.toFixed(1)} | Omega: ${bestO.toFixed(1)} | im=${curImitation.toFixed(2)} | ${elapsedMin}m`);
     }
 }
 
