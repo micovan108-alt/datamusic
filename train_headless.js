@@ -5,10 +5,14 @@ const Vec2 = planck.Vec2;
 
 const ARENA_COUNT = Number(process.env.ARENA_COUNT || 20);
 const EPISODE_STEPS = Number(process.env.EPISODE_STEPS || 840);
-const TARGET_GENS = Number(process.env.TARGET_GENS || 150);
+const TARGET_GENS = Number(process.env.TARGET_GENS || 999999);
 const LOCOMOTION_MODE = process.env.LOCOMOTION_MODE || 'mixed'; // 'walk_jump' | 'parkour' | 'mixed'
 const IMITATION_WEIGHT = Number(process.env.IMITATION_WEIGHT || 0.45);
 const PRETRAIN_STEPS = Number(process.env.PRETRAIN_STEPS || 2000);
+
+// Giới hạn mỗi phiên chạy tối đa 5 tiếng (mặc định 5h, có thể chỉnh qua MAX_RUNTIME_HOURS)
+const MAX_RUNTIME_HOURS = Number(process.env.MAX_RUNTIME_HOURS || 5);
+const MAX_RUNTIME_MS = MAX_RUNTIME_HOURS * 60 * 60 * 1000;
 
 const ALPHA_BRAIN_FILE = './brain_alpha.json';
 const OMEGA_BRAIN_FILE = './brain_omega.json';
@@ -166,7 +170,6 @@ class DeepNeuralNetwork {
     }
 }
 
-// Thầy dạy chuyên biệt cho đi bộ, chạy & bật nhảy vượt chướng ngại vật / hố
 class LocomotionTeacher {
     static computeAction(radar, phase, step, torsoLean, velX) {
         const sinL = Math.sin(phase);
@@ -192,17 +195,14 @@ class LocomotionTeacher {
         if (needJump) {
             const jumpPulse = Math.sin(step * 0.28);
             if (jumpPulse > 0.1) {
-                // Đạp đất bật nhảy lên cao & lao tới
                 hipL = 0.72; kneeL = -0.92; ankleL = 0.35;
                 hipR = 0.52; kneeR = -0.70; ankleR = 0.35;
             } else {
-                // Co gối lấy đà
                 hipL = 0.42; kneeL = -0.50;
                 hipR = 0.42; kneeR = -0.50;
             }
         }
 
-        // Hai tay vung cân bằng ngược nhịp chân (không cầm kiếm vướng víu)
         const shldL  = -0.52 * sinL + 0.12;
         const elbowL = 0.45 + 0.25 * Math.max(0, -sinL);
         const shldR  = -0.52 * sinR + 0.12;
@@ -381,7 +381,6 @@ class WalkerStickman {
             spec.j.setMotorSpeed(motorVel);
         }
 
-        // Chấm điểm chuyên sâu cho đi bộ, chạy & nhảy vượt chướng ngại vật
         const heightAboveGround = headY - groundY;
         this.fitness += heightAboveGround >= 1.50 ? 0.22 : -(1.50 - heightAboveGround) * 0.65;
         this.fitness -= Math.abs(this.torso.getAngle()) * 0.12;
@@ -516,7 +515,7 @@ function evolveSingleBrain(state, scores) {
     return ranked[0].score;
 }
 
-if (PRETRAIN_STEPS > 0) {
+if (PRETRAIN_STEPS > 0 && stateAlpha.generation === 1 && stateOmega.generation === 1) {
     for (let it = 0; it < PRETRAIN_STEPS; it++) {
         const phase = Math.random() * Math.PI * 2;
         const radar = [
@@ -542,8 +541,16 @@ if (PRETRAIN_STEPS > 0) {
 
 const startGen = stateAlpha.generation;
 const t0 = Date.now();
+const deadline = t0 + MAX_RUNTIME_MS;
+
+console.log(`Bắt đầu phiên huấn luyện từ Gen ${startGen}, tự ngắt sau ${MAX_RUNTIME_HOURS}h...`);
 
 for (let g = 0; g < TARGET_GENS; g++) {
+    if (Date.now() >= deadline) {
+        console.log(`Đã chạm mốc ${MAX_RUNTIME_HOURS}h -> tự ngắt phiên để lưu não & mở phiên mới!`);
+        break;
+    }
+
     const courseType = LOCOMOTION_MODE === 'mixed'
         ? (g % 2 === 0 ? 'walk_jump' : 'parkour')
         : LOCOMOTION_MODE;
@@ -563,12 +570,12 @@ for (let g = 0; g < TARGET_GENS; g++) {
     const bestA = evolveSingleBrain(stateAlpha, arenas.map(a => a.alpha.fitness));
     const bestO = evolveSingleBrain(stateOmega, arenas.map(a => a.omega.fitness));
 
-    if ((g + 1) % 10 === 0 || g === TARGET_GENS - 1) {
+    if ((g + 1) % 10 === 0 || g === TARGET_GENS - 1 || Date.now() >= deadline) {
         saveBrains();
-        const sec = ((Date.now() - t0) / 1000).toFixed(1);
-        console.log(`[${courseType}] Gen ${stateAlpha.generation} | Alpha: ${bestA.toFixed(1)} | Omega: ${bestO.toFixed(1)} | ${sec}s`);
+        const elapsedMin = ((Date.now() - t0) / 60000).toFixed(1);
+        console.log(`[${courseType}] Gen ${stateAlpha.generation} | Alpha: ${bestA.toFixed(1)} | Omega: ${bestO.toFixed(1)} | ${elapsedMin}m`);
     }
 }
 
 saveBrains();
-console.log(`Xong ca huấn luyện đi/chạy/nhảy (${startGen} -> ${stateAlpha.generation})!`);
+console.log(`Kết thúc phiên (${startGen} -> ${stateAlpha.generation})!`);
