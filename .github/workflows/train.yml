@@ -1,25 +1,25 @@
-name: Train Stickman AI Headless
+name: Walk & Jump 5h Sessions
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Che do huan luyen (walk_jump | parkour | dummy | duel)'
+        description: 'Che do (mixed | walk_jump | parkour)'
         required: true
-        default: 'walk_jump'
-      generations:
-        description: 'So Gen moi ca'
+        default: 'mixed'
+      max_chains:
+        description: 'So phien tu dong noi tiep toi da'
         required: true
-        default: '120'
-      imitation:
-        description: 'Do bam mau (0.0 - 1.0)'
-        required: true
-        default: '0.35'
-  schedule:
-    - cron: '0 */6 * * *'
+        default: '4'
+      chain_index:
+        description: 'Phien hien tai (noi bo)'
+        required: false
+        default: '1'
+  repository_dispatch:
+    types: [next-train-session]
 
 jobs:
-  train:
+  train_session:
     runs-on: ubuntu-latest
     timeout-minutes: 330
     permissions:
@@ -31,16 +31,41 @@ jobs:
           node-version: '20'
       - name: Install planck-js
         run: npm install planck-js
-      - name: Run headless evolution
+      - name: Run 5h locomotion session
         env:
-          TRAIN_MODE: ${{ github.event.inputs.mode || 'walk_jump' }}
-          TARGET_GENS: ${{ github.event.inputs.generations || '120' }}
-          IMITATION_WEIGHT: ${{ github.event.inputs.imitation || '0.35' }}
-        run: node train_headless.js
+          MAX_RUNTIME_HOURS: '5'
+          LOCOMOTION_MODE: ${{ github.event.client_payload.mode || github.event.inputs.mode || 'mixed' }}
+        run: node train_walk_jump.js
       - name: Commit updated brains
+        id: commit_step
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add brain_alpha.json brain_omega.json
-          git diff --staged --quiet || git commit -m "chore: update Alpha & Omega brains"
-          git push
+          if git diff --staged --quiet; then
+            echo "changed=false" >> $GITHUB_OUTPUT
+          else
+            git commit -m "chore: save walk/jump brains (gen session)"
+            git push
+            echo "changed=true" >> $GITHUB_OUTPUT
+          fi
+      - name: Trigger next 5h session
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          CUR_IDX: ${{ github.event.client_payload.chain_index || github.event.inputs.chain_index || '1' }}
+          MAX_CHAINS: ${{ github.event.client_payload.max_chains || github.event.inputs.max_chains || '4' }}
+          MODE_VAL: ${{ github.event.client_payload.mode || github.event.inputs.mode || 'mixed' }}
+        run: |
+          NEXT_IDX=$((CUR_IDX + 1))
+          if [ "$NEXT_IDX" -le "$MAX_CHAINS" ]; then
+            echo "Kích hoạt phiên tiếp theo: $NEXT_IDX / $MAX_CHAINS"
+            curl -s -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$REPO/dispatches" \
+              -d "{\"event_type\":\"next-train-session\",\"client_payload\":{\"mode\":\"$MODE_VAL\",\"chain_index\":\"$NEXT_IDX\",\"max_chains\":\"$MAX_CHAINS\"}}"
+          else
+            echo "Đã đủ $MAX_CHAINS phiên, dừng chuỗi tự động."
+          fi
