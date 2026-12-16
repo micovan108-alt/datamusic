@@ -1,0 +1,46 @@
+name: Train Stickman AI Headless
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Che do huan luyen (walk_jump | parkour | dummy | duel)'
+        required: true
+        default: 'walk_jump'
+      generations:
+        description: 'So Gen moi ca'
+        required: true
+        default: '120'
+      imitation:
+        description: 'Do bam mau (0.0 - 1.0)'
+        required: true
+        default: '0.35'
+  schedule:
+    - cron: '0 */6 * * *'
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install planck-js
+        run: npm install planck-js
+      - name: Run headless evolution
+        env:
+          TRAIN_MODE: ${{ github.event.inputs.mode || 'walk_jump' }}
+          TARGET_GENS: ${{ github.event.inputs.generations || '120' }}
+          IMITATION_WEIGHT: ${{ github.event.inputs.imitation || '0.35' }}
+        run: node train_headless.js
+      - name: Commit updated brains
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add brain_alpha.json brain_omega.json
+          git diff --staged --quiet || git commit -m "chore: update Alpha & Omega brains"
+          git push
